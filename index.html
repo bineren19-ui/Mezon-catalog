@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Онлайн-каталог</title>
+<style>
+  :root { --bg:#dfe3e6; --bar:#ffffff; --text:#182026; --line:#c9d0d6; color-scheme:light; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#15191d; --bar:#20262c; --text:#eef1f4; --line:#38414a; color-scheme:dark; }
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; }
+
+  header {
+    position:sticky; top:0; z-index:10;
+    display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between;
+    padding:calc(10px + env(safe-area-inset-top)) 14px 10px;
+    background:var(--bar); border-bottom:1px solid var(--line);
+  }
+  h1 { font-size:17px; }
+  .tools { display:flex; gap:6px; align-items:center; }
+  .tools button, .tools a {
+    min-width:38px; height:38px; padding:0 12px;
+    display:inline-flex; align-items:center; justify-content:center;
+    border:1px solid var(--line); border-radius:8px;
+    background:transparent; color:inherit; font:inherit; font-size:15px;
+    text-decoration:none; cursor:pointer;
+  }
+  #counter { font-size:14px; min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
+
+  main { overflow-x:auto; padding:16px 8px 40px; }
+  .page {
+    position:relative; margin:0 auto 14px;
+    background:#fff; box-shadow:0 2px 14px rgba(0,0,0,.18);
+  }
+  .page canvas { display:block; width:100%; height:100%; }
+
+  #status { text-align:center; padding:60px 20px; line-height:1.6; }
+  #status input { margin-top:16px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1 id="title"></h1>
+  <div class="tools">
+    <button id="zoomOut" aria-label="Уменьшить">−</button>
+    <button id="zoomIn" aria-label="Увеличить">+</button>
+    <span id="counter"></span>
+    <button id="full">Во весь экран</button>
+    <a id="download" download>Скачать</a>
+  </div>
+</header>
+
+<main>
+  <div id="status">Загружаем каталог…</div>
+  <div id="pages"></div>
+</main>
+
+<script type="module">
+// ===== НАСТРОЙКИ: меняйте только здесь =====
+const PDF_FILE = "catalog.pdf";          // имя вашего PDF (лежит рядом с index.html)
+const CATALOG_NAME = "Наш каталог";      // название вверху страницы
+// ===========================================
+
+const CDN = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/";
+const $ = id => document.getElementById(id);
+
+$("title").textContent = CATALOG_NAME;
+document.title = CATALOG_NAME;
+$("download").href = PDF_FILE;
+
+let pdfjs, pdf, zoom = 1, items = [], current = 1;
+
+try {
+  pdfjs = await import(CDN + "legacy/build/pdf.min.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc = CDN + "legacy/build/pdf.worker.min.mjs";
+  await openPdf({ url: PDF_FILE });
+} catch (err) {
+  console.error(err);
+  showError();
+}
+
+async function openPdf(source) {
+  pdf = await pdfjs.getDocument({
+    ...source,
+    cMapUrl: CDN + "cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: CDN + "standard_fonts/",
+    isEvalSupported: false
+  }).promise;
+
+  const first = (await pdf.getPage(1)).getViewport({ scale: 1 });
+  $("status").hidden = true;
+
+  // Сначала создаём пустые страницы, рисуем только те, что видны
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const el = document.createElement("div");
+    el.className = "page";
+    el.dataset.n = n;
+    $("pages").append(el);
+    items.push({ el, n, w: first.width, h: first.height, visible: false, task: null, version: 0 });
+  }
+  layout();
+
+  const loader = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      const item = items[e.target.dataset.n - 1];
+      item.visible = e.isIntersecting;
+      item.visible ? render(item) : clear(item);
+    }
+  }, { rootMargin: "800px 0px" });
+
+  items.forEach(i => loader.observe(i.el));
+  updateCounter();
+}
+
+function pageWidth() {
+  return Math.min(window.innerWidth - 16, 1000) * zoom;
+}
+
+function setSize(item) {
+  const width = pageWidth();
+  item.el.style.width = width + "px";
+  item.el.style.height = width * item.h / item.w + "px";
+}
+
+function layout() {
+  items.forEach(setSize);
+}
+
+function clear(item) {
+  item.version++;
+  item.task?.cancel();
+  item.task = null;
+  item.el.replaceChildren();   // освобождаем память телефона
+}
+
+async function render(item) {
+  const version = ++item.version;
+  item.task?.cancel();
+
+  const page = await pdf.getPage(item.n);
+  if (version !== item.version) return;
+
+  const base = page.getViewport({ scale: 1 });
+  item.w = base.width;
+  item.h = base.height;
+  setSize(item);
+
+  // Высокое качество: минимум 2x, максимум 3x плотности пикселей
+  const ratio = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
+  let scale = pageWidth() / base.width * ratio;
+  // Защита от вылета на iPhone: не больше 16 млн пикселей
+  scale = Math.min(scale, Math.sqrt(16000000 / (base.width * base.height)));
+
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+
+  item.task = page.render({ canvasContext: canvas.getContext("2d"), viewport });
+  try {
+    await item.task.promise;
+    if (version === item.version) item.el.replaceChildren(canvas);
+  } catch (err) {
+    if (err.name !== "RenderingCancelledException") console.error(err);
+  }
+}
+
+function redraw() {
+  const anchor = items[current - 1];
+  layout();
+  anchor?.el.scrollIntoView();
+  window.scrollBy(0, -document.querySelector("header").offsetHeight - 8);
+  items.filter(i => i.visible).forEach(render);
+}
+
+function updateCounter() {
+  if (!items.length) return;
+  const middle = window.innerHeight / 2;
+  const found = items.find(i => i.el.getBoundingClientRect().bottom > middle);
+  current = found ? found.n : items.length;
+  $("counter").textContent = current + " / " + items.length;
+}
+
+function changeZoom(step) {
+  zoom = Math.min(3, Math.max(0.5, zoom + step));
+  redraw();
+}
+
+$("zoomIn").onclick = () => changeZoom(0.25);
+$("zoomOut").onclick = () => changeZoom(-0.25);
+$("full").onclick = () =>
+  document.fullscreenElement
+    ? document.exitFullscreen()
+    : document.documentElement.requestFullscreen();
+if (!document.fullscreenEnabled) $("full").hidden = true;
+
+window.addEventListener("scroll", updateCounter, { passive: true });
+
+let timer, lastWidth = window.innerWidth;
+window.addEventListener("resize", () => {
+  if (window.innerWidth === lastWidth) return;
+  lastWidth = window.innerWidth;
+  clearTimeout(timer);
+  timer = setTimeout(redraw, 200);
+});
+
+// Если файл не открылся (например, вы запустили index.html прямо с компьютера)
+function showError() {
+  $("status").hidden = false;
+  $("status").innerHTML =
+    "Не удалось открыть каталог. Проверьте интернет и имя файла.<br>" +
+    "Для проверки на компьютере выберите PDF вручную:<br>" +
+    '<input type="file" accept="application/pdf">';
+  const input = $("status").querySelector("input");
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file || !pdfjs) return;
+    $("download").href = URL.createObjectURL(file);
+    $("download").download = file.name;
+    await openPdf({ data: await file.arrayBuffer() });
+  };
+}
+</script>
+</body>
+</html>
